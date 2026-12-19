@@ -1,0 +1,14 @@
+# =========================
+# Runtime Dependencies
+# =========================
+# Windows-only readline support (safe fallback for other OS)
+pyreadline3==3.5.4 ; platform_system == "Windows"
+
+# =========================
+# Development & Testing
+# =========================
+pytest>=7.0,<9.0
+pytest-cov>=4.0,<6.0
+
+# Optional (recommended for better dev workflow)
+coverage>=7.0,<8.0
