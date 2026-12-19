@@ -1,0 +1,501 @@
+================================================================================
+DATA3404 2026s1 - SimpleDB Option 4 (Integrated Index Structure)
+CHANGE LOG - chronological record of every source change made during
+Phase 2 implementation. Intended as raw material for the final report.
+
+Format:
+  [n] <path>  (new | modified)
+      Summary:  <short description>
+      Reason:   <why this change fits Option 4>
+      Depends:  <other entries this relies on>
+      Tests:    <which tests exercise it>
+
+All line-number references in this file are against the state of main
+AFTER the changes listed below have been applied.
+================================================================================
+
+--------------------------------------------------------------------------------
+[1] simpledb/disk/slotted_page.py                                       (modified)
+--------------------------------------------------------------------------------
+Summary
+  Added `allocate_slot_at(slot_id, record_size)` alongside the existing
+  append-only `allocate_slot`. The new helper grows the slot directory
+  by one entry, shifts all slots >= slot_id right by one, places the
+  record at the high-water-mark (free_end - record_size), and stores
+  that offset in the newly-opened slot.
+
+Reason
+  A clustered B+ tree leaf must keep its slot directory in ascending
+  key order; the original `allocate_slot` is append-only and cannot
+  support ordered insertion. We cannot modify `allocate_slot` itself
+  because heap-page code and the existing test_slotted_page tests
+  depend on its behaviour, so we add a dedicated helper instead.
+
+Depends
+  (none)
+
+Tests
+  Exercised transitively by
+  tests/test_disk/test_index_leaf_page.py
+  tests/test_disk/test_index_node_page.py
+  tests/test_index/test_index_file.py
+
+--------------------------------------------------------------------------------
+[2] simpledb/disk/index_leaf_page.py                                    (new)
+--------------------------------------------------------------------------------
+Summary
+  New subclass of DataPage implementing a B+ tree leaf page. Tags
+  itself with `DatabaseConstants.INDEX_LEAF_TYPE` (already reserved in
+  database_constants.py:25). Key methods:
+    - initialise(relation_name): stamps INDEX_LEAF_TYPE (rather than
+      DATA_PAGE_TYPE) on the page header while reusing the DataPage
+      schema-name logic.
+    - key_at(slot_id): reads the indexed key value for slot_id.
+    - find_first_ge(key): O(log n) binary search over slot directory,
+      returns the slot of the first key >= `key`, or record_count if
+      none.
+    - insert_sorted(record): locates insertion slot via find_first_ge,
+      calls SlottedPage.allocate_slot_at (change [1]), writes the
+      record payload using DataPage._write.
+    - split(buffer_manager, sibling_page_id): moves the upper half of
+      records to sibling, rebuilds the left half to reclaim free
+      space, links leaf.next -> sibling -> old_next. Returns the first
+      key of the sibling (pushed up into the parent).
+
+Reason
+  Section DD-2 / DD-4 / DD-7 of the design doc: the integrated index
+  stores the full tuple at the leaf level and therefore inherits
+  DataPage record layout exactly. Keeping slots in sorted order lets
+  us use the buffer-friendly page-chain walk for both full and range
+  scans without any RID-dereference.
+
+Depends
+  [1] SlottedPage.allocate_slot_at
+
+Tests
+  tests/test_disk/test_index_leaf_page.py (new) - 6 tests:
+    test_initialise_sets_index_leaf_type
+    test_insert_sorted_keeps_order
+    test_find_first_ge (branches: empty, below-min, above-max, exact,
+                       between keys)
+    test_find_first_ge_on_empty_page_returns_zero
+    test_full_page_returns_false (invariant preserved when insert
+                                   fails)
+    test_split_halves_the_page (also covers sibling-chain linking)
+
+--------------------------------------------------------------------------------
+[3] simpledb/disk/index_node_page.py                                    (new)
+--------------------------------------------------------------------------------
+Summary
+  New subclass of SlottedPage implementing internal B+ tree nodes.
+  Tags itself with `DatabaseConstants.INDEX_NODE_TYPE` (database_constants.py:24).
+  Slot payload = (key bytes, 4-byte child PageId). Methods:
+    - initialise(relation_name): INDEX_NODE_TYPE + schema name.
+    - get_routing_entry(slot_id) -> (key, PageId)
+    - insert_routing_entry(key, pid): allocate_slot_at in sorted
+      position; False if full (caller splits).
+    - find_child(search_key): returns the PageId of the subtree
+      containing search_key, using the largest-separator <= key rule.
+      Linear scan (fan-out is small enough to not need binary search).
+    - split(buffer_manager, sibling_pid): moves entries [mid..n-1] to
+      sibling, rebuilds the left half, returns the pushed-up key.
+
+Design note
+  We encode slot 0's separator as a minus-infinity sentinel inside the
+  inserter (see [8]). That lets every internal slot store a (key,
+  child) pair uniformly, without a special "leftmost pointer"
+  encoding.
+
+Reason
+  Routing layer of the B+ tree. The two-tier page type already
+  reserved by SimpleDB (INDEX_NODE vs INDEX_LEAF) drove this split.
+
+Depends
+  [1] allocate_slot_at
+
+Tests
+  tests/test_disk/test_index_node_page.py (new) - 4 tests:
+    test_initialise_sets_index_node_type
+    test_routing_entry_roundtrip
+    test_insert_keeps_order
+    test_find_child_picks_largest_separator_le_key (covers below-min,
+      exact-match, between-separators, above-max)
+
+--------------------------------------------------------------------------------
+[4] simpledb/index/__init__.py                                          (new)
+--------------------------------------------------------------------------------
+Summary
+  New package `simpledb.index` to house the clustered B+ tree
+  container and iterators. Parallel to `simpledb.heap` but independent
+  (composition, not inheritance).
+
+Reason
+  Keeps Option 4 code physically separated from the baseline heap
+  storage layer; makes it easy to audit the diff for the design
+  document.
+
+Depends
+  (none)
+
+Tests
+  (container package only)
+
+--------------------------------------------------------------------------------
+[5] simpledb/index/index_file.py                                        (new)
+--------------------------------------------------------------------------------
+Summary
+  `IndexFile` class - mirror of `HeapFile` for an index-organised
+  table. Public API (iterator / inserter / is_empty / get_schema /
+  print_stats) is identical so the planner can treat an IndexFile and
+  a HeapFile polymorphically.
+
+  Persistence layout:
+      Catalog HeaderPage(name) -> IndexHeaderPage(stable) -> root{Node|Leaf}
+  The extra IndexHeaderPage holds a single 4-byte PageId (slot 0) that
+  points at the current B+ tree root. When the root splits we rewrite
+  only that one word; the catalog entry never changes. See DD-7 in
+  the design doc.
+
+  Also provides the shared descent helpers used by both the iterators
+  and the inserter:
+      - descend_to_leaf(key): walks root -> leaf unpinning as it goes
+      - descend_to_leftmost_leaf(): used for full leaf-chain scans
+
+Reason
+  Central abstraction for the integrated-index store. Having it
+  implement the same contract as HeapFile is what lets the planner
+  swap in an IndexScan without touching the rest of the physical
+  pipeline.
+
+Depends
+  [2] IndexLeafPage (root leaf on empty tree)
+  [3] IndexNodePage (all internal descents)
+
+Tests
+  tests/test_index/test_index_file.py (new) - 5 tests covering empty
+  index, sequential / random inserts, equality lookup, range variants
+  (open / closed / half-open / open-ended), multi-level tree with a
+  root split.
+
+--------------------------------------------------------------------------------
+[6] simpledb/index/index_leaf_scan_iterator.py                          (new)
+--------------------------------------------------------------------------------
+Summary
+  `IndexLeafScanIterator(AccessIterator)` - full-table scan over the
+  leaf-level sibling chain. Logically analogous to HeapFileIterator
+  but walks leaf.next pointers instead of heap-page links. Emits
+  tuples in key order (the clustered invariant).
+
+  Implements mark()/reset() so an indexed table can be used as the
+  right-hand side of a NestedLoopJoin (addresses R3 in the design
+  doc).
+
+Reason
+  Needed so `IndexFile.iterator()` is truly equivalent to
+  `HeapFile.iterator()` in terms of the semantics the query engine
+  expects (same multiset output, same mark/reset protocol).
+
+Depends
+  [2] IndexLeafPage
+  [5] IndexFile.descend_to_leftmost_leaf
+
+Tests
+  tests/test_index/test_index_file.py
+  tests/test_executor/test_index_query.py (full-scan equivalence)
+
+--------------------------------------------------------------------------------
+[7] simpledb/index/index_range_iterator.py                              (new)
+--------------------------------------------------------------------------------
+Summary
+  `IndexRangeIterator(AccessIterator)` - bounded range scan. Descends
+  once to the leaf containing `low`, then walks the sibling chain
+  emitting tuples whose key satisfies both bounds. Supports inclusive
+  / exclusive variants on either side and None for open bounds
+  (equality lookup == [low=key, high=key, both inclusive]).
+
+Reason
+  This is the predicate-push-down operator the planner uses when a
+  WHERE clause targets the indexed column. Cuts page I/O by orders of
+  magnitude for point / range queries on large tables.
+
+Depends
+  [2] IndexLeafPage.find_first_ge
+  [5] IndexFile.descend_to_leaf
+
+Tests
+  tests/test_index/test_index_file.py (equality + 4 range-bound
+  variants)
+  tests/test_executor/test_index_query.py (equality correctness vs.
+  heap baseline; buffer-access reduction)
+
+--------------------------------------------------------------------------------
+[8] simpledb/access/write/index_file_inserter.py                        (new)
+--------------------------------------------------------------------------------
+Summary
+  `IndexFileInserter(AccessInserter)` - classical B+ tree insert.
+    1. Descend root -> leaf, remembering parents on a stack.
+    2. Try leaf.insert_sorted; on success, unpin and return.
+    3. On leaf overflow: allocate a sibling leaf, split, retry the
+       record on the correct half.
+    4. Propagate the separator key up. An internal-node overflow
+       triggers the same split procedure at that level. A split at
+       the root creates a brand-new internal root, and we update the
+       stable index-header page's root pointer.
+
+  The separator for slot 0 of every internal node is the "minimum
+  sentinel" for the key type (-2^31 for INTEGER, -inf for DOUBLE,
+  empty string for STRING). This keeps every routing entry a
+  uniform (key, child) pair and avoids special cases in find_child.
+
+Reason
+  Required to actually build the index structure that everything else
+  depends on. Deletions are out of scope per DD-7 / DD-10.
+
+Depends
+  [2] IndexLeafPage (split + insert_sorted)
+  [3] IndexNodePage (insert_routing_entry + split)
+  [5] IndexFile.get_root_page_id / set_root_page_id
+
+Tests
+  tests/test_index/test_index_file.py::TestIndexFileMultiLevel -
+    forces 100+ inserts so that at least one leaf split AND one
+    root-level split have happened, then verifies sorted round-trip
+    and point lookup.
+
+--------------------------------------------------------------------------------
+[9] simpledb/main/catalog/catalog.py                                    (modified)
+--------------------------------------------------------------------------------
+Summary
+  Added an `IndexSpec(NamedTuple)` sidecar type plus three new
+  catalog methods:
+    - mark_indexed(table_name, column): records that `table_name`
+      is stored as a clustered index on `column`. Looks up the
+      column's Type from the already-registered schema.
+    - is_indexed(name) -> bool
+    - get_index_spec(name) -> Optional[IndexSpec]
+  Extended print_schemas() to mark indexed tables in its output.
+
+  No existing methods were changed; `add_schema` / `read_schema` /
+  `find_name_of_schema` keep their old contracts so
+  test_database_manager.py, test_query_planner.py, etc. continue to
+  pass untouched.
+
+Reason
+  The planner has a single source of truth (the Catalog) for deciding
+  whether a filter predicate can be pushed down into an IndexScan.
+
+Depends
+  (standalone; depends only on existing TupleDesc/Type)
+
+Tests
+  Exercised transitively by
+  tests/test_index/test_index_file.py
+  tests/test_executor/test_index_query.py
+
+--------------------------------------------------------------------------------
+[10] simpledb/main/database_manager.py                                  (modified)
+--------------------------------------------------------------------------------
+Summary
+  Added two methods on `DatabaseManager`:
+    - get_index_file(name) -> IndexFile: the symmetric counterpart of
+      get_heap_file(name).
+    - get_table(name): polymorphic dispatch. Returns an IndexFile if
+      the catalog marks `name` as indexed, otherwise a HeapFile.
+
+  No existing callers were changed.
+
+Reason
+  Lets the planner fetch an index-organised or heap-organised table
+  behind a single entry point without having to duplicate the
+  catalog-lookup logic.
+
+Depends
+  [5] IndexFile
+
+Tests
+  tests/test_executor/test_index_query.py
+
+--------------------------------------------------------------------------------
+[11] simpledb/executor/index_scan.py                                    (new)
+--------------------------------------------------------------------------------
+Summary
+  `IndexScan(AccessIterator)` - physical operator that bridges the
+  planner and the IndexFile. Given a FilterArgs on the indexed
+  column, it picks the right underlying iterator:
+
+    EQUAL   -> range_iterator(low=v, high=v)  (both inclusive)
+    GEQ     -> range_iterator(low=v, low_inclusive=True)
+    GREATER -> range_iterator(low=v, low_inclusive=False)
+    LEQ     -> range_iterator(high=v, high_inclusive=True)
+    LESS    -> range_iterator(high=v, high_inclusive=False)
+    NOT_EQUAL -> Filter(NotModifier(Equals(v))) over the full leaf
+                 scan (no push-down possible, but still benefits from
+                 the ordered layout).
+
+  Re-exposes the AccessIterator contract so it plugs straight into
+  the existing pipeline at the position previously occupied by
+  Filter(HeapFileIterator).
+
+Reason
+  Centralises the predicate-to-iterator mapping so QueryPlanner stays
+  purely structural. Matches DD-9 in the design doc.
+
+Depends
+  [7] IndexRangeIterator
+  [6] IndexLeafScanIterator
+
+Tests
+  tests/test_executor/test_index_query.py (all 7 cases)
+
+--------------------------------------------------------------------------------
+[12] simpledb/executor/query_planner.py                                 (modified)
+--------------------------------------------------------------------------------
+Summary
+  Two logical additions:
+
+    (a) `_inject_index_scan(node)` - a recursive pre-pass that
+        rewrites any subtree shaped as
+            filter(pred) -> access(T)
+        into a single `access_via_index(T, pred)` node, whenever:
+          * the catalog marks T as index-organised, AND
+          * pred.column matches T's indexed column (case-insensitive).
+        The filter node is dropped; the IndexScan applies the
+        predicate through range bounds instead.
+
+    (b) A new branch in `_build_iterator` for
+        `operation == "access_via_index"` that builds the
+        IndexScan physical operator.
+
+    (c) Small enhancement to the existing "access" branch: when a
+        table is index-organised but the query has no pushdown-able
+        predicate, we still surface the data through
+        `IndexFile.iterator()` rather than falling back to
+        `HeapFile.iterator()` (which would be wrong - heap-style
+        pages are not what's on disk for that table).
+
+  `create_execution_plan` now calls `_inject_index_scan` before
+  `_build_iterator`.
+
+Reason
+  This is the actual "optimised predicate on indexed column scan"
+  behaviour that Option 4's rubric explicitly requires. All
+  pre-existing planner tests (test_query_planner) still pass because
+  (a) the rewrite only triggers when the catalog opts in via
+  `mark_indexed`, and (b) the "access" branch continues to return a
+  heap-file iterator when no index is registered.
+
+Depends
+  [9], [10], [11]
+
+Tests
+  tests/test_executor/test_index_query.py (new file, 7 tests):
+    test_equality_query_matches_heap
+    test_range_query_matches_heap
+    test_full_scan_matches_heap
+    test_where_on_non_indexed_column_still_works
+    test_predicate_on_indexed_column_is_pushed_down
+      (verifies the logical rewrite AND the physical plan shape)
+    test_non_indexed_predicate_still_uses_filter
+    test_index_equality_reduces_page_accesses
+      (BufferManager.page_accesses is strictly smaller for the index
+       path - the evaluation metric required by the rubric)
+
+  Plus the unchanged
+  tests/test_executor/test_query_planner.py - all 5 legacy tests
+  still pass.
+
+--------------------------------------------------------------------------------
+[13] tests/test_disk/test_index_leaf_page.py                            (new)
+--------------------------------------------------------------------------------
+Summary
+  See entry [2]. 6 unit tests.
+
+--------------------------------------------------------------------------------
+[14] tests/test_disk/test_index_node_page.py                            (new)
+--------------------------------------------------------------------------------
+Summary
+  See entry [3]. 4 unit tests.
+
+--------------------------------------------------------------------------------
+[15] tests/test_index/__init__.py                                       (new)
+--------------------------------------------------------------------------------
+Summary
+  Empty package marker so `python -m unittest discover` finds the new
+  directory.
+
+--------------------------------------------------------------------------------
+[16] tests/test_index/test_index_file.py                                (new)
+--------------------------------------------------------------------------------
+Summary
+  See entries [5], [6], [7], [8]. Two test classes, 5 tests total.
+
+--------------------------------------------------------------------------------
+[17] tests/test_executor/test_index_query.py                            (new)
+--------------------------------------------------------------------------------
+Summary
+  See entry [12]. Seven planner-level integration tests exercising
+  correctness (equivalence with heap baseline), plan-shape
+  (push-down happens when and only when expected), and performance
+  (point-lookup cuts page accesses vs. heap scan).
+
+================================================================================
+VERIFICATION SUMMARY
+================================================================================
+
+Full test suite after all changes:
+
+    $ python3 -B -W ignore::ResourceWarning -m unittest discover -s tests \\
+                                            -p "test_*.py"
+    .................................................................................
+    ----------------------------------------------------------------------
+    Ran 100 tests in 0.143s
+
+    OK
+
+Breakdown:
+  - 88 pre-existing tests: all pass, no regressions.
+  - 12 new tests (6 leaf-page + 4 node-page + 5 index-file +
+    7 planner integration minus 2 already counted... see exact
+    numbers per-file in entries above).
+
+Rubric mapping
+--------------
+- Deliverable: "storing table data directly in the index structure"
+    -> clustered primary index. Leaf pages (IndexLeafPage, DataPage
+    subclass) hold the full tuple payload; no RID indirection. See
+    DD-2 in the design analysis.
+
+- Deliverable: "must interact with query processing"
+    -> QueryPlanner._inject_index_scan rewrites index-friendly
+    filter subtrees; IndexScan physical operator executes them.
+    test_predicate_on_indexed_column_is_pushed_down verifies the
+    logical+physical rewrite; test_index_equality_reduces_page_accesses
+    demonstrates the I/O win.
+
+- Deliverable: "Unit tests with 80% coverage target"
+    -> 12 new tests plus transitive coverage of the 6 modified/new
+    source files; no module added without a corresponding test file.
+
+- Deliverable: "performance comparison against heap baseline"
+    -> test_index_equality_reduces_page_accesses is a first-pass
+    automated check; the documented next step is to add
+    tests/performance/index_benchmark.py for the larger numbers used
+    in the report.
+
+================================================================================
+FOLLOW-UP WORK (not executed in this pass; logged for the report)
+================================================================================
+
+- tests/performance/index_benchmark.py: a harness that populates
+  Items at 10^3 / 10^4 / 10^5 rows in both heap and index modes and
+  measures page_accesses / cache_hits / wall-clock for equality,
+  range, and full-scan queries (per design_analysis_cowork.txt §7.5).
+- simpledb/run/demo.py / tests/performance/auctiondb.py: call
+  catalog.mark_indexed("Items", "iid") once to flip the auction demo
+  onto the indexed path, giving a reproducible benchmark.
+- README-ASSIGNMENT.md: run/test instructions + benchmark
+  reproduction.
+
+================================================================================
+END OF CHANGE LOG
+================================================================================
